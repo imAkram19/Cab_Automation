@@ -1,0 +1,16 @@
+{
+  "groupName": "Rides_GTI",
+  "selfChatName": "",
+  "responseMessage": "TS24TA1786, Yakub Pasha",
+  "pickupAllowlist": [
+    "warangal",
+    "hanamkonda",
+    "hanumakonda",
+    "kazipet",
+    "subedari",
+    "balasamudram",
+    "fathimanagar"
+  ],
+  "cooldownSeconds": 0,
+  "useGeminiFallback": true
+}

@@ -1,0 +1,20 @@
+{
+  "name": "cab-automation",
+  "version": "1.0.0",
+  "description": "Smart Cab Ride Detection & Auto-Acceptance System for WhatsApp",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test:ocr": "node test/ocr-test.js",
+    "test:matcher": "node test/matcher-test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "playwright": "^1.49.1",
+    "tesseract.js": "^5.1.1"
+  }
+}
