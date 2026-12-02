@@ -127,11 +127,13 @@ function setupImageInterception(page) {
       const contentType = response.headers()['content-type'] || '';
       if (
         (url.includes('mmg.whatsapp.net') || url.includes('media')) &&
+        !url.includes('pps.whatsapp.net') &&
         contentType.startsWith('image/') &&
         response.status() === 200
       ) {
         const buffer = await response.body();
-        if (buffer && buffer.length > 2000) {
+        // Skip small avatars/thumbnails (< 25KB) so they never pollute ride screenshot buffer
+        if (buffer && buffer.length > 25000) {
           imageBuffer.set(url, {
             base64: buffer.toString('base64'),
             timestamp: Date.now(),
@@ -186,35 +188,159 @@ function getLatestInterceptedImage(imageBuffer, maxAgeMs = 15000) {
  * @param {string} dataId
  * @returns {Promise<string | null>}
  */
-async function extractImageFromDOM(page, dataId) {
+/**
+ * Extract up to 3 candidate image base64 strings from a message's DOM,
+ * targeting chat media containers and excluding profile avatars/icons.
+ * Waits briefly if WhatsApp is still decrypting the full-res blob image.
+ * @param {import('playwright').Page} page
+ * @param {string} dataId
+ * @returns {Promise<string[]>}
+ */
+async function extractImageCandidatesFromDOM(page, dataId) {
   try {
-    // Poll briefly (up to 2s) for the full-res blob: image to finish decrypting
+    // Poll briefly (up to ~2s) for the full-res blob: image to finish decrypting.
+    // Prefer >= 300px wide media-container images first; fall back to >= 150px after 1.2s.
     for (let attempt = 0; attempt < 65; attempt++) {
-      const base64 = await page.evaluate((id) => {
-        const msgEl = document.querySelector(`[data-id="${CSS.escape(id)}"]`);
-        if (!msgEl) return null;
+      const minWidth = attempt < 40 ? 300 : 150;
+      const candidates = await page.evaluate(
+        ({ id, minW }) => {
+          const msgEl = document.querySelector(`[data-id="${CSS.escape(id)}"]`);
+          if (!msgEl) return [];
 
-        // Prefer blob: images (decrypted full/preview image) with real dimensions
-        const imgs = Array.from(msgEl.querySelectorAll('img[src^="blob:"]'));
-        const target = imgs.find((im) => im.complete && im.naturalWidth >= 150);
-        if (!target) return null;
+          const isAvatar = (im) => {
+            const src = im.getAttribute('src') || '';
+            if (src.includes('pps.whatsapp.net')) return true;
+            if (im.closest('[data-testid="default-user"], [data-testid="avatar"]')) return true;
+            // Small square icons/avatars
+            if (im.naturalWidth <= 120 && im.naturalHeight <= 120) return true;
+            return false;
+          };
 
-        const canvas = document.createElement('canvas');
-        canvas.width = target.naturalWidth;
-        canvas.height = target.naturalHeight;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(target, 0, 0);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-        return dataUrl.split(',')[1] || null;
-      }, dataId);
+          const mediaImgs = Array.from(
+            msgEl.querySelectorAll(
+              'div[aria-label*="Open picture"] img[src^="blob:"], div[role="button"] img[src^="blob:"], img[src^="blob:"], img[src^="data:image"]'
+            )
+          );
 
-      if (base64) return base64;
+          const seenEls = new Set();
+          const ranked = [];
+          for (const im of mediaImgs) {
+            if (seenEls.has(im)) continue;
+            seenEls.add(im);
+            if (!im.complete || im.naturalWidth < minW || isAvatar(im)) continue;
+            const inMediaContainer = Boolean(
+              im.closest('div[aria-label*="Open picture"], div[role="button"]')
+            );
+            ranked.push({
+              im,
+              score: (inMediaContainer ? 1e9 : 0) + im.naturalWidth * im.naturalHeight,
+            });
+          }
+
+          if (ranked.length === 0) return [];
+          ranked.sort((a, b) => b.score - a.score);
+
+          const out = [];
+          const seenB64 = new Set();
+          for (const item of ranked.slice(0, 3)) {
+            try {
+              const canvas = document.createElement('canvas');
+              canvas.width = item.im.naturalWidth;
+              canvas.height = item.im.naturalHeight;
+              const ctx = canvas.getContext('2d');
+              ctx.drawImage(item.im, 0, 0);
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+              const b64 = dataUrl.split(',')[1];
+              if (b64 && !seenB64.has(b64)) {
+                seenB64.add(b64);
+                out.push(b64);
+              }
+            } catch {
+              // Ignore tainted/unreadable canvas
+            }
+          }
+          return out;
+        },
+        { id: dataId, minW: minWidth }
+      );
+
+      if (candidates.length > 0) return candidates;
       await new Promise((r) => setTimeout(r, 30));
     }
-    return null;
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Backwards-compatible helper returning the best DOM image candidate.
+ * @param {import('playwright').Page} page
+ * @param {string} dataId
+ * @returns {Promise<string | null>}
+ */
+async function extractImageFromDOM(page, dataId) {
+  const candidates = await extractImageCandidatesFromDOM(page, dataId);
+  return candidates[0] || null;
+}
+
+/**
+ * Fast fallback: capture the rendered media element directly via Playwright screenshot.
+ * Useful if canvas extraction fails or returns an unreadable blob.
+ * @param {import('playwright').Page} page
+ * @param {string} dataId
+ * @returns {Promise<string | null>}
+ */
+async function captureMediaScreenshot(page, dataId) {
+  try {
+    const escapedId = dataId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const mediaLoc = page
+      .locator(
+        `[data-id="${escapedId}"] div[aria-label*="Open picture"], [data-id="${escapedId}"] div[role="button"]:has(img[src^="blob:"])`
+      )
+      .first();
+    if ((await mediaLoc.count()) === 0) return null;
+    const buf = await mediaLoc.screenshot({ type: 'jpeg', quality: 90, timeout: 1000 });
+    return buf ? buf.toString('base64') : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Check if a message sender matches the configured allowedSenders list.
+ * Empty/missing allowedSenders allows all senders.
+ * @param {string} sender
+ * @param {string[]} allowedSenders
+ * @returns {boolean}
+ */
+function isSenderAllowed(sender, allowedSenders) {
+  if (!Array.isArray(allowedSenders) || allowedSenders.length === 0) {
+    return true;
+  }
+  const normalizedList = allowedSenders
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+  if (normalizedList.length === 0) return true;
+  if (!sender) return false;
+
+  const senderLower = sender.toLowerCase();
+  const senderDigits = sender.replace(/\D/g, '');
+
+  for (const allowed of normalizedList) {
+    const allowedLower = allowed.toLowerCase();
+    if (senderLower.includes(allowedLower)) return true;
+
+    const allowedDigits = allowed.replace(/\D/g, '');
+    if (
+      allowedDigits.length >= 7 &&
+      senderDigits.length >= 7 &&
+      (senderDigits.endsWith(allowedDigits) || allowedDigits.endsWith(senderDigits))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -336,6 +462,17 @@ async function waitForChatToSettle(page) {
   }
 }
 
+const monitorHealth = {
+  lastPollOkAt: Date.now(),
+  lastPollDurationMs: 0,
+  consecutivePollErrors: 0,
+  inExpectedChat: true,
+};
+
+function getMonitorHealth() {
+  return { ...monitorHealth };
+}
+
 /**
  * Poll the active chat for new incoming messages at the bottom of #main.
  * Ignores outgoing messages (our own replies), historical/unread messages,
@@ -360,16 +497,19 @@ async function watchForNewMessages(page, onMessage, expectedChatName = '') {
   for (const id of initialIds) seenIds.add(id);
 
   const watchStartTime = Date.now();
+  monitorHealth.lastPollOkAt = Date.now();
+  monitorHealth.consecutivePollErrors = 0;
 
   let processing = false;
   const intervalId = setInterval(async () => {
     if (processing) return;
     processing = true;
+    const pollStart = Date.now();
     try {
-      const recentMessages = await page.evaluate(
+      const scan = await page.evaluate(
         ({ knownIds, chatName }) => {
           const mainEl = document.querySelector('#main');
-          if (!mainEl) return [];
+          if (!mainEl) return { inExpectedChat: false, messages: [] };
 
           if (chatName) {
             const header = mainEl.querySelector('header');
@@ -379,7 +519,7 @@ async function watchForNewMessages(page, onMessage, expectedChatName = '') {
               );
               const headerText = header.innerText || '';
               if (!hasExactTitle && !headerText.includes(chatName)) {
-                return [];
+                return { inExpectedChat: false, messages: [] };
               }
             }
           }
@@ -410,9 +550,12 @@ async function watchForNewMessages(page, onMessage, expectedChatName = '') {
               continue;
             }
 
-            const hasImage = Boolean(
-              msgEl.querySelector('img[src^="blob:"], img[src^="data:image"]')
-            );
+            const hasImage = Array.from(
+              msgEl.querySelectorAll('img[src^="blob:"], img[src^="data:image"]')
+            ).some((im) => {
+              const w = im.naturalWidth || im.clientWidth || 0;
+              return w === 0 || w >= 100;
+            });
             const textEl = msgEl.querySelector('span.selectable-text');
             const text = textEl ? textEl.innerText : '';
 
@@ -432,24 +575,39 @@ async function watchForNewMessages(page, onMessage, expectedChatName = '') {
             const prePlainText = prePlainEl
               ? prePlainEl.getAttribute('data-pre-plain-text') || ''
               : '';
+            let sender = '';
+            if (prePlainText) {
+              const sm = prePlainText.match(/^\[[^\]]+\]\s*([^:]+):/);
+              if (sm) sender = sm[1].trim();
+            }
+            if (!sender) {
+              const authorEl = msgEl.querySelector('span[dir="auto"][aria-label]');
+              if (authorEl) sender = (authorEl.innerText || '').trim();
+            }
             const timeText = getTimeText(msgEl);
 
             results.push({
               dataId,
               hasImage,
               text,
+              sender,
               prePlainText,
               timeText,
               insertedAboveSeen,
             });
           }
 
-          return results;
+          return { inExpectedChat: true, messages: results };
         },
         { knownIds: Array.from(seenIds), chatName: expectedChatName }
       );
 
-      for (const msg of recentMessages) {
+      monitorHealth.lastPollOkAt = Date.now();
+      monitorHealth.lastPollDurationMs = monitorHealth.lastPollOkAt - pollStart;
+      monitorHealth.consecutivePollErrors = 0;
+      monitorHealth.inExpectedChat = scan.inExpectedChat;
+
+      for (const msg of scan.messages) {
         if (!msg.dataId || seenIds.has(msg.dataId)) continue;
         seenIds.add(msg.dataId);
 
@@ -463,7 +621,7 @@ async function watchForNewMessages(page, onMessage, expectedChatName = '') {
         });
       }
     } catch {
-      // Page may be navigating or temporarily unavailable
+      monitorHealth.consecutivePollErrors++;
     } finally {
       processing = false;
     }
@@ -500,7 +658,11 @@ module.exports = {
   setupImageInterception,
   getLatestInterceptedImage,
   extractImageFromDOM,
+  extractImageCandidatesFromDOM,
+  captureMediaScreenshot,
+  isSenderAllowed,
   watchForNewMessages,
   isDisconnected,
   isHistoricalMessage,
+  getMonitorHealth,
 };

@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/index.js",
     "test:ocr": "node test/ocr-test.js",
-    "test:matcher": "node test/matcher-test.js"
+    "test:matcher": "node test/matcher-test.js",
+    "test:all": "npm run test:matcher && node test/production-suite.js"
   },
   "keywords": [],
   "author": "",

@@ -4,6 +4,7 @@
  */
 
 const logger = require('./logger');
+const buzzer = require('./buzzer');
 
 /**
  * Send the auto-reply in the group immediately, then notify and log.
@@ -15,6 +16,11 @@ const logger = require('./logger');
 async function handleMatch(page, monitor, rideDetails, config) {
   // CRITICAL PATH: reply in the currently open group chat immediately
   await monitor.sendGroupMessage(page, config.responseMessage);
+
+  // Trigger non-blocking repeating buzzer until user turns it off
+  if (config.enableBuzzer !== false) {
+    buzzer.start();
+  }
 
   // NON-CRITICAL: log immediately (fast sync append), notify asynchronously
   logger.log({

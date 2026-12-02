@@ -7,12 +7,19 @@ const Tesseract = require('tesseract.js');
 
 let worker = null;
 
+const WARMUP_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64'
+);
+
 /**
  * Initialize and warm up the Tesseract OCR worker.
  */
 async function initOCR() {
   if (worker) return worker;
   worker = await Tesseract.createWorker('eng');
+  // Pre-warm WASM/LSTM pipeline so the first real ride screenshot is fast
+  await worker.recognize(WARMUP_PNG);
   return worker;
 }
 
@@ -112,18 +119,34 @@ function extractPickupFromOCRText(ocrText) {
     );
   };
 
+  const endLineIndices = [];
   for (let i = 0; i < lines.length; i++) {
     if (isAddressEndLine(lines[i])) {
-      const addressLines = [lines[i]];
-      for (let j = i - 1; j >= 0; j--) {
-        if (isHeaderLine(lines[j])) break;
-        // Stop if we hit a very short noise token above a blank-like gap or bullet
-        addressLines.unshift(lines[j]);
-        // Pickup addresses in Uber Reserve are 1–3 lines
-        if (addressLines.length >= 3) break;
-      }
-      return addressLines.join(', ').replace(/\s+/g, ' ').trim();
+      endLineIndices.push(i);
     }
+  }
+
+  // On an Uber Reserve card, both pickup and drop-off have address-end lines.
+  // If only 1 address block was read (e.g. pickup was highlighted/obscured),
+  // return null so we fall back to Gemini instead of mistaking drop-off for pickup.
+  const hasUberCardHeader = lines.some((l) =>
+    /\b(uber|intercity|reservation)\b/i.test(l)
+  );
+  if (hasUberCardHeader && endLineIndices.length < 2) {
+    return null;
+  }
+
+  if (endLineIndices.length > 0) {
+    const i = endLineIndices[0];
+    const addressLines = [lines[i]];
+    for (let j = i - 1; j >= 0; j--) {
+      if (isHeaderLine(lines[j])) break;
+      // Stop if we hit a very short noise token above a blank-like gap or bullet
+      addressLines.unshift(lines[j]);
+      // Pickup addresses in Uber Reserve are 1–3 lines
+      if (addressLines.length >= 3) break;
+    }
+    return addressLines.join(', ').replace(/\s+/g, ' ').trim();
   }
 
   return null;
@@ -146,13 +169,23 @@ async function extractPickupFromImage(imageBase64) {
 
   const recognizeOpts = {};
   if (dims && dims.width > 200 && dims.height > 100) {
-    // Uber Reserve text is in the left ~62%; the map widget sits on the right
-    recognizeOpts.rectangle = {
-      top: 0,
-      left: 0,
-      width: Math.floor(dims.width * 0.62),
-      height: dims.height,
-    };
+    if (dims.width > dims.height) {
+      // Landscape Uber Reserve card: skip top price bar, bottom distance bar, and right map
+      recognizeOpts.rectangle = {
+        top: Math.floor(dims.height * 0.10),
+        left: 0,
+        width: Math.floor(dims.width * 0.58),
+        height: Math.floor(dims.height * 0.78),
+      };
+    } else {
+      // Portrait screenshot: keep full height, crop out right map widget
+      recognizeOpts.rectangle = {
+        top: 0,
+        left: 0,
+        width: Math.floor(dims.width * 0.62),
+        height: dims.height,
+      };
+    }
   }
 
   const { data } = await worker.recognize(buffer, recognizeOpts);
@@ -182,7 +215,7 @@ async function geminiExtractPickup(imageBase64) {
 
   try {
     const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
