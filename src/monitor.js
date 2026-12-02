@@ -16,7 +16,13 @@ async function launchWhatsApp() {
   const context = await chromium.launchPersistentContext(AUTH_DIR, {
     headless: false,
     viewport: { width: 1280, height: 800 },
-    args: ['--disable-blink-features=AutomationControlled'],
+    args: [
+      '--disable-blink-features=AutomationControlled',
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-features=CalculateNativeWinOcclusion',
+    ],
   });
 
   const page = context.pages()[0] || (await context.newPage());
@@ -98,7 +104,9 @@ async function navigateToChat(page, chatName) {
  * @param {string} text
  */
 async function sendGroupMessage(page, text) {
-  const input = await waitForAnySelector(page, COMPOSER_SELECTORS, 3000);
+  const input =
+    (await page.$(COMPOSER_SELECTORS.join(', '))) ||
+    (await waitForAnySelector(page, COMPOSER_SELECTORS, 3000));
   await input.click();
   await input.fill(text);
   await page.keyboard.press('Enter');
@@ -181,7 +189,7 @@ function getLatestInterceptedImage(imageBuffer, maxAgeMs = 15000) {
 async function extractImageFromDOM(page, dataId) {
   try {
     // Poll briefly (up to 2s) for the full-res blob: image to finish decrypting
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 65; attempt++) {
       const base64 = await page.evaluate((id) => {
         const msgEl = document.querySelector(`[data-id="${CSS.escape(id)}"]`);
         if (!msgEl) return null;
@@ -201,7 +209,7 @@ async function extractImageFromDOM(page, dataId) {
       }, dataId);
 
       if (base64) return base64;
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 30));
     }
     return null;
   } catch {
@@ -210,17 +218,138 @@ async function extractImageFromDOM(page, dataId) {
 }
 
 /**
- * Inject a MutationObserver into the active chat to detect incoming messages.
- * Ignores outgoing messages (our own replies) and deduplicates by data-id.
+ * Parse a time string ("11:35 pm", "23:35") into a local timestamp (ms) relative to nowMs.
+ * @param {string} timeStr
+ * @param {number} nowMs
+ * @returns {number | null}
+ */
+function parseTimeStringToMs(timeStr, nowMs) {
+  if (!timeStr) return null;
+  const m = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?:\s*([ap]m))?$/i);
+  if (!m) return null;
+
+  let hours = parseInt(m[1], 10);
+  const minutes = parseInt(m[2], 10);
+  const meridiem = m[3] ? m[3].toLowerCase() : null;
+
+  if (meridiem === 'pm' && hours < 12) hours += 12;
+  if (meridiem === 'am' && hours === 12) hours = 0;
+  if (hours > 23 || minutes > 59) return null;
+
+  const d = new Date(nowMs);
+  d.setHours(hours, minutes, 0, 0);
+  // If parsed time is > 5 minutes in the future, it belongs to yesterday (midnight wrap)
+  if (d.getTime() > nowMs + 5 * 60 * 1000) {
+    d.setDate(d.getDate() - 1);
+  }
+  return d.getTime();
+}
+
+/**
+ * Determine whether a detected message is an older/unread message from before
+ * monitoring started (grace window: 90 seconds before watchStartTime).
+ * @param {{ prePlainText?: string, timeText?: string }} msg
+ * @param {number} watchStartTime
+ * @param {number} [nowMs]
+ * @returns {boolean}
+ */
+function isHistoricalMessage(msg, watchStartTime, nowMs = Date.now()) {
+  const graceMs = 90 * 1000;
+
+  if (msg.prePlainText) {
+    // Format: "[23:35, 30/11/2026] Sender: " or "[11:35 PM, 11/30/2026] Sender: "
+    const match = msg.prePlainText.match(/^\[([^,\]]+),\s*([^\]]+)\]/);
+    if (match) {
+      const timePart = match[1].trim();
+      const datePart = match[2].trim();
+      const dateNums = datePart.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+      const timeMs = parseTimeStringToMs(timePart, nowMs);
+
+      if (dateNums && timeMs !== null) {
+        const a = parseInt(dateNums[1], 10);
+        const b = parseInt(dateNums[2], 10);
+        let year = parseInt(dateNums[3], 10);
+        if (year < 100) year += 2000;
+
+        const nowDate = new Date(nowMs);
+        const todayDay = nowDate.getDate();
+        const todayMonth = nowDate.getMonth() + 1;
+        const todayYear = nowDate.getFullYear();
+
+        const isToday =
+          year === todayYear &&
+          ((a === todayDay && b === todayMonth) || (a === todayMonth && b === todayDay));
+
+        if (!isToday) return true;
+        return timeMs < watchStartTime - graceMs;
+      }
+    }
+  }
+
+  if (msg.timeText) {
+    const timeMs = parseTimeStringToMs(msg.timeText, nowMs);
+    if (timeMs !== null && timeMs < watchStartTime - graceMs) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Wait for WhatsApp Web's initial chat history & unread messages to finish
+ * rendering/syncing, and scroll to the bottom so unread messages are loaded.
+ * @param {import('playwright').Page} page
+ */
+async function waitForChatToSettle(page) {
+  // If WhatsApp opened at the "X UNREAD MESSAGES" divider, click "Scroll to bottom"
+  try {
+    const scrollBtn = await page.$(
+      'div[aria-label="Scroll to bottom"], button[aria-label="Scroll to bottom"]'
+    );
+    if (scrollBtn && (await scrollBtn.isVisible())) {
+      await scrollBtn.click();
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  } catch {
+    // Ignore if scroll button is not present
+  }
+
+  let lastCount = -1;
+  let stableChecks = 0;
+  const maxWaitMs = 6000;
+  const pollMs = 400;
+  const start = Date.now();
+
+  while (Date.now() - start < maxWaitMs) {
+    const count = await page.evaluate(
+      () => document.querySelectorAll('#main [data-id]').length
+    );
+    if (count === lastCount && count > 0) {
+      stableChecks++;
+      if (stableChecks >= 4) break; // Stable for ~1.6s
+    } else {
+      lastCount = count;
+      stableChecks = 0;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+/**
+ * Poll the active chat for new incoming messages at the bottom of #main.
+ * Ignores outgoing messages (our own replies), historical/unread messages,
+ * and deduplicates by data-id.
  * @param {import('playwright').Page} page
  * @param {(msg: { dataId: string, hasImage: boolean, text: string }) => Promise<void>} onMessage
- * @returns {() => void} stop function
+ * @param {string} [expectedChatName]
+ * @returns {Promise<() => void>} stop function
  */
-async function watchForNewMessages(page, onMessage) {
+async function watchForNewMessages(page, onMessage, expectedChatName = '') {
   const seenIds = new Set();
 
-  // Wait briefly for WhatsApp Web to finish rendering initial chat history
-  await new Promise((r) => setTimeout(r, 1500));
+  // Wait for initial chat history & unread messages to finish syncing/rendering
+  await waitForChatToSettle(page);
 
   // Seed all existing messages so we NEVER reply to chat history on start/reload
   const initialIds = await page.evaluate(() => {
@@ -230,80 +359,115 @@ async function watchForNewMessages(page, onMessage) {
   });
   for (const id of initialIds) seenIds.add(id);
 
-  await page.evaluate(() => {
-    window.__cabQueue = [];
-    if (window.__cabObserver) {
-      window.__cabObserver.disconnect();
-    }
-
-    const chatContainer =
-      document.querySelector('#main div[role="application"]') ||
-      document.querySelector('#main');
-
-    if (!chatContainer) return;
-
-    const extractFromNode = (root) => {
-      const candidates = [];
-      if (root.getAttribute && root.getAttribute('data-id')) {
-        candidates.push(root);
-      }
-      if (root.querySelectorAll) {
-        candidates.push(...root.querySelectorAll('[data-id]'));
-      }
-
-      for (const msgEl of candidates) {
-        const dataId = msgEl.getAttribute('data-id');
-        if (!dataId) continue;
-        // Skip outgoing messages (sent by us)
-        if (dataId.startsWith('true_') || msgEl.classList.contains('message-out')) {
-          continue;
-        }
-        const hasImage = Boolean(
-          msgEl.querySelector('img[src^="blob:"], img[src^="data:image"]')
-        );
-        const textEl = msgEl.querySelector('span.selectable-text');
-        const text = textEl ? textEl.innerText : '';
-        window.__cabQueue.push({ dataId, hasImage, text });
-      }
-    };
-
-    const observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          if (node.nodeType === 1) {
-            extractFromNode(node);
-          }
-        }
-      }
-    });
-
-    observer.observe(chatContainer, { childList: true, subtree: true });
-    window.__cabObserver = observer;
-  });
+  const watchStartTime = Date.now();
 
   let processing = false;
   const intervalId = setInterval(async () => {
     if (processing) return;
     processing = true;
     try {
-      const queued = await page.evaluate(() => {
-        if (!window.__cabQueue || window.__cabQueue.length === 0) return [];
-        return window.__cabQueue.splice(0);
-      });
+      const recentMessages = await page.evaluate(
+        ({ knownIds, chatName }) => {
+          const mainEl = document.querySelector('#main');
+          if (!mainEl) return [];
 
-      for (const msg of queued) {
+          if (chatName) {
+            const header = mainEl.querySelector('header');
+            if (header) {
+              const hasExactTitle = Array.from(header.querySelectorAll('[title]')).some(
+                (el) => el.getAttribute('title') === chatName
+              );
+              const headerText = header.innerText || '';
+              if (!hasExactTitle && !headerText.includes(chatName)) {
+                return [];
+              }
+            }
+          }
+
+          const knownSet = new Set(knownIds);
+          const allMsgs = Array.from(mainEl.querySelectorAll('[data-id]'));
+          const tailStart = Math.max(0, allMsgs.length - 15);
+          const results = [];
+
+          const getTimeText = (msgEl) => {
+            const spans = Array.from(msgEl.querySelectorAll('span'));
+            for (let i = spans.length - 1; i >= 0; i--) {
+              const t = (spans[i].innerText || '').trim();
+              if (/^\d{1,2}:\d{2}(?:\s*[ap]m)?$/i.test(t)) {
+                return t;
+              }
+            }
+            return '';
+          };
+
+          for (let idx = tailStart; idx < allMsgs.length; idx++) {
+            const msgEl = allMsgs[idx];
+            const dataId = msgEl.getAttribute('data-id');
+            if (!dataId || knownSet.has(dataId)) continue;
+
+            // Skip outgoing messages (sent by us)
+            if (dataId.startsWith('true_') || msgEl.classList.contains('message-out')) {
+              continue;
+            }
+
+            const hasImage = Boolean(
+              msgEl.querySelector('img[src^="blob:"], img[src^="data:image"]')
+            );
+            const textEl = msgEl.querySelector('span.selectable-text');
+            const text = textEl ? textEl.innerText : '';
+
+            // Don't return empty shell nodes before their img/text child renders
+            if (!hasImage && (!text || !text.trim())) continue;
+
+            let insertedAboveSeen = false;
+            for (let j = idx + 1; j < allMsgs.length; j++) {
+              const nextId = allMsgs[j].getAttribute('data-id');
+              if (nextId && knownSet.has(nextId)) {
+                insertedAboveSeen = true;
+                break;
+              }
+            }
+
+            const prePlainEl = msgEl.querySelector('[data-pre-plain-text]');
+            const prePlainText = prePlainEl
+              ? prePlainEl.getAttribute('data-pre-plain-text') || ''
+              : '';
+            const timeText = getTimeText(msgEl);
+
+            results.push({
+              dataId,
+              hasImage,
+              text,
+              prePlainText,
+              timeText,
+              insertedAboveSeen,
+            });
+          }
+
+          return results;
+        },
+        { knownIds: Array.from(seenIds), chatName: expectedChatName }
+      );
+
+      for (const msg of recentMessages) {
         if (!msg.dataId || seenIds.has(msg.dataId)) continue;
-        // Don't mark empty shell nodes as seen before their img/text child renders
-        if (!msg.hasImage && (!msg.text || !msg.text.trim())) continue;
         seenIds.add(msg.dataId);
-        await onMessage(msg);
+
+        if (msg.insertedAboveSeen || isHistoricalMessage(msg, watchStartTime)) {
+          continue;
+        }
+
+        // Process concurrently so slow OCR/Gemini calls never block fast text matches
+        Promise.resolve(onMessage(msg)).catch((err) => {
+          console.error('Message handler error:', err.message);
+        });
       }
     } catch {
       // Page may be navigating or temporarily unavailable
     } finally {
       processing = false;
     }
-  }, 250);
+  }, 50);
 
   return () => clearInterval(intervalId);
 }
@@ -338,4 +502,5 @@ module.exports = {
   extractImageFromDOM,
   watchForNewMessages,
   isDisconnected,
+  isHistoricalMessage,
 };

@@ -198,7 +198,11 @@ async function main() {
     }
   };
 
-  let stopWatching = await monitor.watchForNewMessages(page, handleIncomingMessage);
+  let stopWatching = await monitor.watchForNewMessages(
+    page,
+    handleIncomingMessage,
+    config.groupName
+  );
 
   // 6. Periodic connection health check (every 30s)
   setInterval(async () => {
@@ -210,7 +214,11 @@ async function main() {
         await page.reload({ waitUntil: 'domcontentloaded' });
         await monitor.waitForWhatsAppReady(page);
         await monitor.navigateToChat(page, config.groupName);
-        stopWatching = await monitor.watchForNewMessages(page, handleIncomingMessage);
+        stopWatching = await monitor.watchForNewMessages(
+          page,
+          handleIncomingMessage,
+          config.groupName
+        );
         console.log('✅ Reconnected and back in group');
       } catch (err) {
         console.error('❌ Reconnect failed:', err.message);
