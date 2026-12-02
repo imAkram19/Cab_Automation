@@ -1,5 +1,5 @@
 {
-  "groupName": "Rides_GTI",
+  "groupName": "HYDERABAD GTi-CAMEL 3500 Deposit...",
   "selfChatName": "",
   "responseMessage": "TS24TA1786, Yakub Pasha",
   "pickupAllowlist": [
@@ -12,5 +12,10 @@
     "fathimanagar"
   ],
   "cooldownSeconds": 0,
-  "useGeminiFallback": true
+  "useGeminiFallback": true,
+  "enableBuzzer": true,
+  "heartbeatIntervalSeconds": 120,
+  "allowedSenders": [],
+  "textDedupeSeconds": 120,
+  "followUpImageWindowSeconds": 30
 }

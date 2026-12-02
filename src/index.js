@@ -6,6 +6,7 @@
 
 require('dotenv').config();
 
+const crypto = require('crypto');
 const monitor = require('./monitor');
 const matcher = require('./matcher');
 const responder = require('./responder');
@@ -44,6 +45,57 @@ function shouldSkipDuplicateText(text, recentTextMap, windowMs, nowMs = Date.now
   }
 
   recentTextMap.set(key, nowMs);
+  return false;
+}
+
+function isDuplicateImageHash(imageBase64, recentImageMap, windowMs, nowMs = Date.now()) {
+  if (!imageBase64 || windowMs <= 0) return false;
+  const hashKey = `hash:${crypto.createHash('sha256').update(imageBase64).digest('hex')}`;
+  const prev = recentImageMap.get(hashKey);
+  return prev !== undefined && nowMs - prev < windowMs;
+}
+
+/**
+ * Deduplicate repeated image replies within windowMs using image hash
+ * and/or matched keyword. Only called when an image matched!
+ * @param {string | null} imageBase64
+ * @param {string | null} keyword
+ * @param {Map<string, number>} recentImageMap
+ * @param {number} windowMs
+ * @param {number} [nowMs]
+ * @returns {boolean} true if duplicate and should be skipped
+ */
+function shouldSkipDuplicateImage(
+  imageBase64,
+  keyword,
+  recentImageMap,
+  windowMs,
+  nowMs = Date.now()
+) {
+  if (windowMs <= 0) return false;
+
+  for (const [k, ts] of recentImageMap) {
+    if (nowMs - ts >= windowMs) {
+      recentImageMap.delete(k);
+    }
+  }
+
+  const hashKey = imageBase64
+    ? `hash:${crypto.createHash('sha256').update(imageBase64).digest('hex')}`
+    : null;
+  const kwKey = keyword ? `kw:${keyword.trim().toLowerCase()}` : null;
+
+  if (hashKey) {
+    const prevHash = recentImageMap.get(hashKey);
+    if (prevHash !== undefined && nowMs - prevHash < windowMs) return true;
+  }
+  if (kwKey) {
+    const prevKw = recentImageMap.get(kwKey);
+    if (prevKw !== undefined && nowMs - prevKw < windowMs) return true;
+  }
+
+  if (hashKey) recentImageMap.set(hashKey, nowMs);
+  if (kwKey) recentImageMap.set(kwKey, nowMs);
   return false;
 }
 
@@ -124,13 +176,17 @@ async function main() {
   console.log('🔍 Watching for incoming rides...\n');
 
   const recentTextReplies = new Map();
+  const recentImageReplies = new Map();
   const textDedupeMs =
     (Number(config.textDedupeSeconds) > 0 ? Number(config.textDedupeSeconds) : 120) *
+    1000;
+  const imageDedupeMs =
+    (Number(config.imageDedupeSeconds) > 0 ? Number(config.imageDedupeSeconds) : 120) *
     1000;
   const followUpWindowMs =
     (Number(config.followUpImageWindowSeconds) > 0
       ? Number(config.followUpImageWindowSeconds)
-      : 30) * 1000;
+      : 120) * 1000;
   let pendingTextMatch = null;
 
   // 5. Watch for new messages
@@ -216,6 +272,12 @@ async function main() {
         return;
       }
 
+      // Pre-OCR duplicate check by exact image hash (read-only; skips exact re-sends in ~1ms)
+      if (isDuplicateImageHash(candidates[0], recentImageReplies, imageDedupeMs)) {
+        console.log('⏭️  Duplicate image (exact re-send within 2m) — skipping');
+        return;
+      }
+
       // Try local OCR across candidates; if candidate #1 is an avatar/corrupt, fall back in ms
       const tOcr = Date.now();
       let ocrResult = { confident: false, pickup: null, confidence: 0 };
@@ -292,6 +354,12 @@ async function main() {
       const elapsed = Date.now() - startTime;
 
       if (match.match) {
+        if (shouldSkipDuplicateImage(bestImage, match.keyword, recentImageReplies, imageDedupeMs)) {
+          console.log(
+            `⏭️  Duplicate image keyword ("${match.keyword}") within 2m — skipping`
+          );
+          return;
+        }
         console.log(`   ✅ MATCH (${match.keyword}) — replying! [${elapsed}ms]`);
         lastReplyTime = Date.now();
         await responder.handleMatch(
@@ -327,9 +395,15 @@ async function main() {
           pickup: result.pickup,
           timestamp: Date.now(),
         };
-        if (shouldSkipDuplicateText(msg.text, recentTextReplies, textDedupeMs)) {
+        if (
+          shouldSkipDuplicateText(
+            result.keyword || result.pickup,
+            recentTextReplies,
+            textDedupeMs
+          )
+        ) {
           console.log(
-            `⏭️  Duplicate text match ("${result.pickup}") — already replied, skipping`
+            `⏭️  Duplicate text keyword ("${result.keyword}") within 2m — skipping`
           );
           return;
         }
@@ -423,5 +497,6 @@ if (require.main === module) {
 
 module.exports = {
   shouldSkipDuplicateText,
+  shouldSkipDuplicateImage,
   shouldInstantReplyFollowUpImage,
 };

@@ -22,6 +22,7 @@ const buzzer = require('../src/buzzer');
 const health = require('../src/health');
 const {
   shouldSkipDuplicateText,
+  shouldSkipDuplicateImage,
   shouldInstantReplyFollowUpImage,
 } = require('../src/index');
 const logger = require('../src/logger');
@@ -473,6 +474,23 @@ async function run() {
     assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', null, 30000, t0 + 1000), false);
   });
 
+  await test('ImageDedupe: skips duplicate image hash or keyword within 2m, allows after expiry', () => {
+    const map = new Map();
+    const t0 = 3_000_000;
+    const windowMs = 120_000;
+
+    // 1st image -> reply (false = do not skip)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_AAA', 'hanamkonda', map, windowMs, t0), false);
+    // Exact same image bytes within 2m -> skip (true)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_AAA', 'hanamkonda', map, windowMs, t0 + 10000), true);
+    // Altered/different image bytes with SAME keyword within 2m -> skip (true)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_BBB', 'hanamkonda', map, windowMs, t0 + 20000), true);
+    // Different keyword & different image -> allow (false)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_CCC', 'kazipet', map, windowMs, t0 + 30000), false);
+    // Same keyword after 2m expires -> allow (false)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_DDD', 'hanamkonda', map, windowMs, t0 + windowMs + 1), false);
+  });
+
   await matcher.terminateOCR();
 
   console.log('\n' + '='.repeat(70));
@@ -583,6 +601,23 @@ run().catch(async (err) => {
     assert.strictEqual(shouldInstantReplyFollowUpImage('Driver B', pending, 30000, t0 + 10000), true);
     assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', pending, 30000, t0 + 35000), false);
     assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', null, 30000, t0 + 1000), false);
+  });
+
+  await test('ImageDedupe: skips duplicate image hash or keyword within 2m, allows after expiry', () => {
+    const map = new Map();
+    const t0 = 3_000_000;
+    const windowMs = 120_000;
+
+    // 1st image -> reply (false = do not skip)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_AAA', 'hanamkonda', map, windowMs, t0), false);
+    // Exact same image bytes within 2m -> skip (true)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_AAA', 'hanamkonda', map, windowMs, t0 + 10000), true);
+    // Altered/different image bytes with SAME keyword within 2m -> skip (true)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_BBB', 'hanamkonda', map, windowMs, t0 + 20000), true);
+    // Different keyword & different image -> allow (false)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_CCC', 'kazipet', map, windowMs, t0 + 30000), false);
+    // Same keyword after 2m expires -> allow (false)
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_DDD', 'hanamkonda', map, windowMs, t0 + windowMs + 1), false);
   });
 
   await matcher.terminateOCR();
