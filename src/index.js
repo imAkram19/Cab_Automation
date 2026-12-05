@@ -111,6 +111,9 @@ function shouldSkipDuplicateImage(
 function shouldInstantReplyFollowUpImage(sender, pendingMatch, windowMs, nowMs = Date.now()) {
   if (!pendingMatch || windowMs <= 0) return false;
   if (nowMs - pendingMatch.timestamp > windowMs) return false;
+  if (pendingMatch.remainingCount !== undefined && pendingMatch.remainingCount <= 0) {
+    return false;
+  }
   return true;
 }
 
@@ -181,12 +184,14 @@ async function main() {
     (Number(config.textDedupeSeconds) > 0 ? Number(config.textDedupeSeconds) : 120) *
     1000;
   const imageDedupeMs =
-    (Number(config.imageDedupeSeconds) > 0 ? Number(config.imageDedupeSeconds) : 120) *
+    (config.imageDedupeSeconds !== undefined ? Number(config.imageDedupeSeconds) : 0) *
     1000;
   const followUpWindowMs =
     (Number(config.followUpImageWindowSeconds) > 0
       ? Number(config.followUpImageWindowSeconds)
-      : 120) * 1000;
+      : 60) * 1000;
+  const followUpMaxCount =
+    Number(config.followUpImageMaxCount) > 0 ? Number(config.followUpImageMaxCount) : 3;
   let pendingTextMatch = null;
 
   // 5. Watch for new messages
@@ -210,6 +215,12 @@ async function main() {
       // reply to every incoming image in 0ms without waiting for OCR, then log OCR in background.
       if (shouldInstantReplyFollowUpImage(msg.sender, pendingTextMatch, followUpWindowMs)) {
         const matchedTextInfo = pendingTextMatch;
+        if (pendingTextMatch.remainingCount !== undefined) {
+          pendingTextMatch.remainingCount--;
+          if (pendingTextMatch.remainingCount <= 0) {
+            pendingTextMatch = null;
+          }
+        }
         const elapsed = Date.now() - startTime;
         console.log(
           `⚡ Follow-up image after text match ("${matchedTextInfo.pickup}") — replying immediately! [${elapsed}ms]`
@@ -394,6 +405,7 @@ async function main() {
           sender: msg.sender || '',
           pickup: result.pickup,
           timestamp: Date.now(),
+          remainingCount: followUpMaxCount,
         };
         if (
           shouldSkipDuplicateText(
@@ -403,24 +415,12 @@ async function main() {
           )
         ) {
           console.log(
-            `⏭️  Duplicate text keyword ("${result.keyword}") within 2m — skipping`
+            `⏭️  Duplicate text keyword ("${result.keyword}") within 2m — waiting for image`
           );
           return;
         }
         console.log(
-          `💬 Text MATCH (${result.keyword}): "${result.pickup}" — replying! [${elapsed}ms]`
-        );
-        lastReplyTime = Date.now();
-        await responder.handleMatch(
-          page,
-          monitor,
-          {
-            type: 'text',
-            pickup: result.pickup,
-            keyword: result.keyword,
-            responseTimeMs: elapsed,
-          },
-          config
+          `👀 Text MATCH (${result.keyword}): "${result.pickup}" — waiting for image (no text reply sent) [${elapsed}ms]`
         );
       }
     }

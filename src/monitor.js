@@ -108,8 +108,15 @@ async function sendGroupMessage(page, text) {
     (await page.$(COMPOSER_SELECTORS.join(', '))) ||
     (await waitForAnySelector(page, COMPOSER_SELECTORS, 3000));
   await input.click();
-  await input.fill(text);
+  await page.keyboard.insertText(text);
   await page.keyboard.press('Enter');
+
+  // Verify composer cleared; if Enter didn't submit, click the Send button
+  const stillHasText = await input.evaluate((el) => (el.innerText || '').trim().length > 0).catch(() => false);
+  if (stillHasText) {
+    const sendBtn = await page.$('button[aria-label="Send"], span[data-icon="send"]');
+    if (sendBtn) await sendBtn.click();
+  }
 }
 
 /**

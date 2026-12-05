@@ -464,14 +464,19 @@ async function run() {
     );
   });
 
-  await test('FollowUpImage: triggers 0ms reply for all images within window, rejects expired', () => {
+  await test('FollowUpImage: triggers 0ms reply for up to 3 images within 60s, rejects 4th or expired', () => {
     const t0 = 2_000_000;
-    const pending = { sender: 'Driver A', pickup: 'Warangal', timestamp: t0 };
-    assert.strictEqual(shouldInstantReplyFollowUpImage('driver a', pending, 30000, t0 + 1000), true);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('', pending, 30000, t0 + 5000), true);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver B', pending, 30000, t0 + 10000), true);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', pending, 30000, t0 + 35000), false);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', null, 30000, t0 + 1000), false);
+    const pending = { sender: 'Driver A', pickup: 'Warangal', timestamp: t0, remainingCount: 3 };
+    for (let i = 1; i <= 3; i++) {
+      assert.strictEqual(shouldInstantReplyFollowUpImage('', pending, 60000, t0 + i * 5000), true);
+      pending.remainingCount--;
+    }
+    // 4th image within 60s -> false (falls back to normal OCR)
+    assert.strictEqual(shouldInstantReplyFollowUpImage('', pending, 60000, t0 + 20000), false);
+    // Expired after 60s even with remainingCount > 0 -> false
+    const freshPending = { sender: 'Driver A', pickup: 'Warangal', timestamp: t0, remainingCount: 3 };
+    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', freshPending, 60000, t0 + 65000), false);
+    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', null, 60000, t0 + 1000), false);
   });
 
   await test('ImageDedupe: skips duplicate image hash or keyword within 2m, allows after expiry', () => {
@@ -489,6 +494,8 @@ async function run() {
     assert.strictEqual(shouldSkipDuplicateImage('IMG_CCC', 'kazipet', map, windowMs, t0 + 30000), false);
     // Same keyword after 2m expires -> allow (false)
     assert.strictEqual(shouldSkipDuplicateImage('IMG_DDD', 'hanamkonda', map, windowMs, t0 + windowMs + 1), false);
+    // When windowMs === 0 (disabled), identical image & keyword are never skipped
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_AAA', 'hanamkonda', map, 0, t0 + 10000), false);
   });
 
   await matcher.terminateOCR();
@@ -593,14 +600,19 @@ run().catch(async (err) => {
     );
   });
 
-  await test('FollowUpImage: triggers 0ms reply for all images within window, rejects expired', () => {
+  await test('FollowUpImage: triggers 0ms reply for up to 3 images within 60s, rejects 4th or expired', () => {
     const t0 = 2_000_000;
-    const pending = { sender: 'Driver A', pickup: 'Warangal', timestamp: t0 };
-    assert.strictEqual(shouldInstantReplyFollowUpImage('driver a', pending, 30000, t0 + 1000), true);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('', pending, 30000, t0 + 5000), true);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver B', pending, 30000, t0 + 10000), true);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', pending, 30000, t0 + 35000), false);
-    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', null, 30000, t0 + 1000), false);
+    const pending = { sender: 'Driver A', pickup: 'Warangal', timestamp: t0, remainingCount: 3 };
+    for (let i = 1; i <= 3; i++) {
+      assert.strictEqual(shouldInstantReplyFollowUpImage('', pending, 60000, t0 + i * 5000), true);
+      pending.remainingCount--;
+    }
+    // 4th image within 60s -> false (falls back to normal OCR)
+    assert.strictEqual(shouldInstantReplyFollowUpImage('', pending, 60000, t0 + 20000), false);
+    // Expired after 60s even with remainingCount > 0 -> false
+    const freshPending = { sender: 'Driver A', pickup: 'Warangal', timestamp: t0, remainingCount: 3 };
+    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', freshPending, 60000, t0 + 65000), false);
+    assert.strictEqual(shouldInstantReplyFollowUpImage('Driver A', null, 60000, t0 + 1000), false);
   });
 
   await test('ImageDedupe: skips duplicate image hash or keyword within 2m, allows after expiry', () => {
@@ -618,6 +630,8 @@ run().catch(async (err) => {
     assert.strictEqual(shouldSkipDuplicateImage('IMG_CCC', 'kazipet', map, windowMs, t0 + 30000), false);
     // Same keyword after 2m expires -> allow (false)
     assert.strictEqual(shouldSkipDuplicateImage('IMG_DDD', 'hanamkonda', map, windowMs, t0 + windowMs + 1), false);
+    // When windowMs === 0 (disabled), identical image & keyword are never skipped
+    assert.strictEqual(shouldSkipDuplicateImage('IMG_AAA', 'hanamkonda', map, 0, t0 + 10000), false);
   });
 
   await matcher.terminateOCR();
